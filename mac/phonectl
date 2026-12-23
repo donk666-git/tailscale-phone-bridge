@@ -1,0 +1,654 @@
+#!/usr/bin/env python3
+"""
+phonectl — Control an Android device and sync original photos over Tailscale
+(with automatic private LAN/hotspot direct acceleration).
+
+Reads configuration from ~/.config/tailscale-phone-bridge/config.json
+(or the path specified in TAILBRIDGE_CONFIG).
+"""
+import argparse
+import datetime
+import hashlib
+import io
+import json
+import os
+import socket
+import subprocess as sp
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import warnings
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+from PIL import Image
+from vncdotool import api, client, rfb
+
+
+class MobileClient(client.VNCDoToolClient):
+    encoding = rfb.Encoding.ZRLE
+
+
+class MobileFactory(client.VNCDoToolFactory):
+    protocol = MobileClient
+
+
+warnings.filterwarnings("ignore", message="TripleDES has been moved.*", module="vncdotool.rfb")
+
+DEFAULT_CONFIG_PATH = Path.home() / ".config" / "tailscale-phone-bridge" / "config.json"
+CACHE_DIR = Path.home() / ".cache" / "tailscale-phone-bridge"
+LAST_FRAME_FILE = CACHE_DIR / "last_frame.sha1"
+
+
+def load_config():
+    cfg_path = Path(os.environ.get("TAILBRIDGE_CONFIG", str(DEFAULT_CONFIG_PATH))).expanduser()
+    if not cfg_path.exists():
+        sys.exit(
+            f"未找到配置文件：{cfg_path}\n"
+            "请先将仓库中的 config.example.json 复制到上述路径并填入你的设备 Tailscale IP 与主机名。"
+        )
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception as e:
+        sys.exit(f"配置文件解析失败（{cfg_path}）：{e}")
+
+    ip = cfg.get("tailscale_ip", "").strip()
+    if not ip or ip == "100.x.y.z":
+        sys.exit(f"请先在 {cfg_path} 中配置真实的 tailscale_ip。")
+
+    return {
+        "device_hostname": cfg.get("device_hostname", "").strip(),
+        "tailscale_ip": ip,
+        "vnc_port": int(cfg.get("vnc_port", 5900)),
+        "photo_port": int(cfg.get("photo_port", 5901)),
+        "lan_photo_port": int(cfg.get("lan_photo_port", 5902)),
+        "vnc_keychain_service": cfg.get("vnc_keychain_service", "tailbridge-vnc"),
+        "photo_keychain_service": cfg.get("photo_keychain_service", "tailbridge-photo"),
+        "keychain_account": cfg.get("keychain_account", "owner"),
+        "tailscale_cli": cfg.get("tailscale_cli", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"),
+        "token_header": cfg.get("token_header", "X-TailBridge-Token"),
+    }
+
+
+def check_tailscale(cfg):
+    ts = cfg["tailscale_cli"]
+    ip = cfg["tailscale_ip"]
+    expected_host = cfg["device_hostname"].lower()
+    data = json.loads(sp.check_output([ts, "status", "--json"], timeout=8))
+    if data.get("BackendState") != "Running":
+        sys.exit("Tailscale 未运行，已停止。")
+    peers = data.get("Peer", {}).values()
+    matched = False
+    for item in peers:
+        if ip in item.get("TailscaleIPs", []):
+            if not expected_host or item.get("HostName", "").lower() == expected_host:
+                matched = True
+                break
+    if not matched:
+        sys.exit(f"未在 Tailscale 节点列表中匹配到目标设备（IP={ip}），已停止。")
+
+
+def get_photo_token(cfg):
+    try:
+        tok = sp.check_output(
+            [
+                "security",
+                "find-generic-password",
+                "-s",
+                cfg["photo_keychain_service"],
+                "-a",
+                cfg["keychain_account"],
+                "-w",
+            ],
+            text=True,
+            stderr=sp.DEVNULL,
+        ).strip()
+        if tok:
+            return tok
+    except sp.SubprocessError:
+        pass
+    sys.exit("尚未保存照片同步码。请先在手机助手查看同步码，并执行：phonectl photos auth <同步码>")
+
+
+def save_photo_token(cfg, token):
+    token = token.strip().upper()
+    if not token:
+        sys.exit("同步码不能为空。")
+    sp.run(
+        [
+            "security",
+            "add-generic-password",
+            "-U",
+            "-s",
+            cfg["photo_keychain_service"],
+            "-a",
+            cfg["keychain_account"],
+            "-w",
+            token,
+        ],
+        check=True,
+    )
+    print("照片同步码已保存到 macOS 钥匙串。")
+
+
+def photo_request(cfg, path, method="GET", token=None, timeout=30, base_url=None):
+    if token is None:
+        token = get_photo_token(cfg)
+    url = (base_url or f"http://{cfg['tailscale_ip']}:{cfg['photo_port']}") + path
+    req = urllib.request.Request(url, method=method, headers={cfg["token_header"]: token})
+    # Bypass system HTTP proxies so Tailscale and local hotspot traffic go directly.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        return opener.open(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        if e.code == 401:
+            sys.exit("照片同步码不正确（401）。请核对手机端同步码后重新执行 phonectl photos auth <同步码>")
+        if e.code == 429:
+            sys.exit("同步码连续错误次数过多，手机端已临时锁定 60 秒，请稍后再试。")
+        sys.exit(f"手机照片服务返回 HTTP {e.code}：{body}")
+    except (urllib.error.URLError, OSError) as e:
+        sys.exit(f"无法连接手机照片服务 {url}（{e}）。请确认手机端已启动照片同步服务。")
+
+
+def photo_json(cfg, path, method="GET", token=None, timeout=30, base_url=None):
+    with photo_request(cfg, path, method=method, token=token, timeout=timeout, base_url=base_url) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def resolve_photo_base_url(cfg, token, tailscale_only=False):
+    ts_base = f"http://{cfg['tailscale_ip']}:{cfg['photo_port']}"
+    health = photo_json(cfg, "/health", token=token, timeout=15, base_url=ts_base)
+    if tailscale_only:
+        return ts_base, health, False
+    lan_port = health.get("lan_port") or cfg["lan_photo_port"]
+    for lan_ip in health.get("lan_ips") or []:
+        cand = f"http://{lan_ip}:{lan_port}"
+        try:
+            req = urllib.request.Request(cand + "/health", method="GET", headers={cfg["token_header"]: token})
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(req, timeout=2.0) as resp:
+                h = json.loads(resp.read().decode("utf-8"))
+                if h.get("ok"):
+                    return cand, health, True
+        except Exception:
+            continue
+    return ts_base, health, False
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def extract_exif_date(path):
+    try:
+        with Image.open(path) as im:
+            exif = im.getexif()
+            if not exif:
+                return None
+            for tag in (36867, 36868, 306):
+                val = exif.get(tag)
+                if isinstance(val, str) and len(val) >= 10:
+                    d = val[:10].replace(":", "-")
+                    datetime.date.fromisoformat(d)
+                    return d
+            try:
+                sub = exif.get_ifd(34665)
+                for tag in (36867, 36868):
+                    val = sub.get(tag)
+                    if isinstance(val, str) and len(val) >= 10:
+                        d = val[:10].replace(":", "-")
+                        datetime.date.fromisoformat(d)
+                        return d
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return None
+
+
+def item_fallback_date(item):
+    ms = item.get("date_taken_ms") or 0
+    if ms > 946684800000:
+        return datetime.datetime.fromtimestamp(ms / 1000.0).strftime("%Y-%m-%d")
+    sec = item.get("date_modified_s") or 0
+    if sec > 946684800:
+        return datetime.datetime.fromtimestamp(sec).strftime("%Y-%m-%d")
+    return datetime.date.today().isoformat()
+
+
+def index_local_hashes(dest_dir):
+    cache_key = hashlib.sha256(str(dest_dir).encode("utf-8")).hexdigest()[:16]
+    cache_path = CACHE_DIR / f"sha256_cache_{cache_key}.json"
+    cache = {}
+    if cache_path.exists():
+        try:
+            cache = json.loads(cache_path.read_text(encoding="utf-8"))
+        except Exception:
+            cache = {}
+
+    hashes = {}
+    name_sizes = {}
+    new_cache = {}
+    scanned = 0
+    for root, _, files in os.walk(dest_dir):
+        for fn in files:
+            if fn.startswith("."):
+                continue
+            p = Path(root) / fn
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if st.st_size == 0:
+                continue
+            key = str(p)
+            cached = cache.get(key)
+            if cached and cached[0] == st.st_size and cached[1] == st.st_mtime_ns:
+                h = cached[2]
+            else:
+                h = sha256_file(p)
+            new_cache[key] = [st.st_size, st.st_mtime_ns, h]
+            hashes[h] = key
+            name_sizes[(fn.lower(), st.st_size)] = key
+            scanned += 1
+
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps(new_cache, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+    return hashes, name_sizes, scanned
+
+
+def unique_dest_path(folder, filename):
+    candidate = folder / filename
+    if not candidate.exists():
+        return candidate
+    stem = candidate.stem
+    suffix = candidate.suffix
+    idx = 1
+    while True:
+        c = folder / f"{stem}_{idx}{suffix}"
+        if not c.exists():
+            return c
+        idx += 1
+
+
+def cmd_photos(cfg, args):
+    if args.photo_op == "auth":
+        save_photo_token(cfg, args.token)
+        return
+
+    check_tailscale(cfg)
+    token = get_photo_token(cfg)
+
+    if args.photo_op == "status":
+        base_url, res, is_lan = resolve_photo_base_url(cfg, token)
+        lan_info = f" · 热点/局域网直连可用: {base_url}" if is_lan else ""
+        print(
+            f"照片服务 · {res.get('ip')}:{cfg['photo_port']} ({res.get('iface')}) · "
+            f"图片:{'✓' if res.get('images') else '✗'} "
+            f"视频:{'✓' if res.get('video') else '✗'} "
+            f"原图位置:{'✓' if res.get('location') else '✗'}{lan_info}"
+        )
+        return
+
+    if args.photo_op == "list":
+        base_url, _, _ = resolve_photo_base_url(cfg, token, tailscale_only=args.tailscale_only)
+        qs = urllib.parse.urlencode({"since": args.since, "video": "1" if args.video else "0"})
+        data = photo_json(cfg, f"/photos?{qs}", token=token, timeout=30, base_url=base_url)
+        items = data.get("items", [])
+        if args.buckets:
+            allow = {b.strip() for b in args.buckets.split(",") if b.strip()}
+            items = [it for it in items if (it.get("bucket") or "") in allow]
+        if args.json_out:
+            print(json.dumps(items, ensure_ascii=False, indent=2))
+            return
+        by_bucket = {}
+        by_date = {}
+        total_bytes = 0
+        for it in items:
+            b = it.get("bucket") or "(无相册)"
+            d = item_fallback_date(it)
+            by_bucket[b] = by_bucket.get(b, 0) + 1
+            by_date[d] = by_date.get(d, 0) + 1
+            total_bytes += it.get("size") or 0
+        print(f"自 {args.since} 起共找到 {len(items)} 项（{total_bytes / 1e6:.1f} MB）")
+        print("按相册分布：")
+        for b, cnt in sorted(by_bucket.items(), key=lambda x: (-x[1], x[0])):
+            print(f"  - {b}: {cnt}")
+        print("按日期分布：")
+        for d, cnt in sorted(by_date.items()):
+            print(f"  - {d}: {cnt}")
+        return
+
+    if args.photo_op == "sync":
+        dest = Path(args.dest).expanduser().resolve()
+        if not dest.exists():
+            sys.exit(f"目标目录不存在：{dest}")
+
+        base_url, _, is_lan = resolve_photo_base_url(cfg, token, tailscale_only=args.tailscale_only)
+        if is_lan:
+            print(f"已自动切换热点/局域网高速直连：{base_url}", flush=True)
+        else:
+            print(f"通过 Tailscale 连接：{base_url}", flush=True)
+
+        print(f"正在建立本地文件去重索引（SHA-256 + 文件名大小）：{dest} ...", flush=True)
+        local_hashes, local_name_sizes, scanned = index_local_hashes(dest)
+        print(f"本地已索引 {scanned} 个文件（{len(local_hashes)} 个唯一哈希）。", flush=True)
+
+        qs = urllib.parse.urlencode({"since": args.since, "video": "1" if args.video else "0"})
+        data = photo_json(cfg, f"/photos?{qs}", token=token, timeout=30, base_url=base_url)
+        items = data.get("items", [])
+
+        if args.buckets:
+            allow = {b.strip() for b in args.buckets.split(",") if b.strip()}
+            items = [it for it in items if (it.get("bucket") or "") in allow]
+        if args.exclude_buckets:
+            deny = {b.strip() for b in args.exclude_buckets.split(",") if b.strip()}
+            items = [it for it in items if (it.get("bucket") or "") not in deny]
+
+        if not args.include_older_modified:
+            items = [it for it in items if item_fallback_date(it) >= args.since]
+
+        print(f"手机端筛选后待核对：{len(items)} 项（since={args.since}）。", flush=True)
+        if not items:
+            print("没有需要同步的新文件。")
+            return
+
+        lock = threading.Lock()
+        stats = {"skipped": 0, "downloaded": 0, "errors": 0, "bytes": 0, "by_date": {}}
+
+        def process_one(it):
+            itype = it["type"]
+            iid = it["id"]
+            name = os.path.basename(it.get("name") or f"{itype}_{iid}")
+            size = int(it.get("size") or 0)
+            ns_key = (name.lower(), size)
+
+            if not args.strict_sha_only and size > 0:
+                with lock:
+                    if ns_key in local_name_sizes:
+                        stats["skipped"] += 1
+                        return ("skip_ns", name, size)
+
+            remote_sha = None
+            for attempt in range(3):
+                try:
+                    h_res = photo_json(cfg, f"/item/{itype}/{iid}/sha256", token=token, timeout=60, base_url=base_url)
+                    remote_sha = h_res["sha256"]
+                    break
+                except Exception:
+                    if attempt == 2:
+                        raise
+                    time.sleep(1.5 * (attempt + 1))
+
+            with lock:
+                if remote_sha in local_hashes or (not args.strict_sha_only and size > 0 and ns_key in local_name_sizes):
+                    stats["skipped"] += 1
+                    return ("skip", name, remote_sha)
+                if args.dry_run:
+                    local_hashes[remote_sha] = "(dry-run)"
+                    if size > 0:
+                        local_name_sizes[ns_key] = "(dry-run)"
+                    d = item_fallback_date(it)
+                    stats["downloaded"] += 1
+                    stats["bytes"] += size
+                    stats["by_date"][d] = stats["by_date"].get(d, 0) + 1
+                    return ("dry", name, d)
+
+            tmp_path = dest / f".tailbridge_tmp_{itype}_{iid}_{os.getpid()}.part"
+            for attempt in range(3):
+                dl_hash = hashlib.sha256()
+                dl_bytes = 0
+                try:
+                    with photo_request(cfg, f"/item/{itype}/{iid}", token=token, timeout=180, base_url=base_url) as resp, open(tmp_path, "wb") as out:
+                        while True:
+                            chunk = resp.read(262144)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                            dl_hash.update(chunk)
+                            dl_bytes += len(chunk)
+
+                    actual_sha = dl_hash.hexdigest()
+                    if actual_sha != remote_sha:
+                        tmp_path.unlink(missing_ok=True)
+                        raise RuntimeError(f"SHA-256 校验不一致：{name}")
+
+                    with lock:
+                        if actual_sha in local_hashes or (not args.strict_sha_only and dl_bytes > 0 and (name.lower(), dl_bytes) in local_name_sizes):
+                            tmp_path.unlink(missing_ok=True)
+                            stats["skipped"] += 1
+                            return ("skip", name, actual_sha)
+
+                        shoot_date = extract_exif_date(tmp_path) or item_fallback_date(it)
+                        if shoot_date < args.since and not args.include_older_modified:
+                            tmp_path.unlink(missing_ok=True)
+                            stats["skipped"] += 1
+                            return ("skip_old", name, shoot_date)
+
+                        target_dir = dest / shoot_date / args.subfolder if args.subfolder else dest / shoot_date
+                        target_dir.mkdir(parents=True, exist_ok=True)
+                        final_path = unique_dest_path(target_dir, name)
+                        os.replace(tmp_path, final_path)
+
+                        ts_ms = it.get("date_taken_ms") or 0
+                        ts_sec = (ts_ms / 1000.0) if ts_ms > 946684800000 else (it.get("date_modified_s") or time.time())
+                        try:
+                            os.utime(final_path, (ts_sec, ts_sec))
+                        except OSError:
+                            pass
+
+                        local_hashes[actual_sha] = str(final_path)
+                        if dl_bytes > 0:
+                            local_name_sizes[(name.lower(), dl_bytes)] = str(final_path)
+                        stats["downloaded"] += 1
+                        stats["bytes"] += dl_bytes
+                        stats["by_date"][shoot_date] = stats["by_date"].get(shoot_date, 0) + 1
+                        return ("ok", str(final_path.relative_to(dest)), dl_bytes)
+                except Exception:
+                    tmp_path.unlink(missing_ok=True)
+                    if attempt == 2:
+                        raise
+                    time.sleep(2.0 * (attempt + 1))
+
+        done = 0
+        total = len(items)
+        with ThreadPoolExecutor(max_workers=max(1, min(args.workers, 6))) as ex:
+            futs = {ex.submit(process_one, it): it for it in items}
+            for fut in as_completed(futs):
+                done += 1
+                it = futs[fut]
+                try:
+                    kind, info, extra = fut.result()
+                    if kind == "ok":
+                        print(f"[{done}/{total}] ✓ {info} ({extra / 1e6:.2f} MB)", flush=True)
+                    elif kind == "dry":
+                        print(f"[{done}/{total}] [演练] 将下载 {info} -> {extra}", flush=True)
+                    elif done % 25 == 0 or done == total:
+                        print(f"[{done}/{total}] 已跳过重复 {stats['skipped']} / 已下载 {stats['downloaded']}", flush=True)
+                except Exception as e:
+                    with lock:
+                        stats["errors"] += 1
+                    print(f"[{done}/{total}] ✗ {it.get('name')}: {e}", file=sys.stderr, flush=True)
+
+        print("\n=== 同步完成 ===")
+        print(f"扫描总计：{total} 项")
+        print(f"去重跳过：{stats['skipped']} 项")
+        print(f"{'预计' if args.dry_run else '新增'}下载：{stats['downloaded']} 项（{stats['bytes'] / 1e6:.1f} MB）")
+        if stats["errors"]:
+            print(f"失败：{stats['errors']} 项")
+        if stats["by_date"]:
+            print("按日期新增：")
+            for d, c in sorted(stats["by_date"].items()):
+                print(f"  - {d}: {c} 张")
+        if not args.dry_run and stats["downloaded"] > 0:
+            index_local_hashes(dest)
+
+
+def cmd_restart_vnc(cfg):
+    check_tailscale(cfg)
+    res = photo_json(cfg, "/vnc/restart", method="POST", timeout=15)
+    if res.get("ok"):
+        print("已向手机发送重启 droidVNC-NG 请求，等待 2 秒后可重试 status。")
+    else:
+        sys.exit("手机端重启远控失败，请检查手机助手中的 droidVNC-NG 密钥与 Tailscale 状态。")
+
+
+def cmd_vnc(cfg, args):
+    check_tailscale(cfg)
+    ip = cfg["tailscale_ip"]
+    port = cfg["vnc_port"]
+    with socket.create_connection((ip, port), timeout=10) as s:
+        if not s.recv(12, socket.MSG_WAITALL).startswith(b"RFB 003.008"):
+            sys.exit("未识别的服务，已停止。")
+        s.sendall(b"RFB 003.008\n")
+        count = int.from_bytes(s.recv(1), "big")
+        modes = set(s.recv(count, socket.MSG_WAITALL)) if count else set()
+        if 2 not in modes or 1 in modes:
+            sys.exit("服务端身份验证配置不符，请检查 VNC 密码设置。")
+    if args.op == "view":
+        sp.run(["open", f"vnc://{ip}:{port}"], check=True)
+        return
+    password = sp.check_output(
+        [
+            "security",
+            "find-generic-password",
+            "-s",
+            cfg["vnc_keychain_service"],
+            "-a",
+            cfg["keychain_account"],
+            "-w",
+        ],
+        text=True,
+    ).strip()
+    with api.connect(f"{ip}::{port}", password=password, timeout=25, factory_class=MobileFactory) as c:
+        def grab():
+            stream = io.BytesIO()
+            c.captureScreen(stream, format="PNG")
+            return stream, Image.open(stream)
+
+        c.pause(1.0)
+        buf, im = grab()
+        if args.op in ["status", "screen", "tap", "swipe"]:
+            w, h = im.size
+            frame_hash = hashlib.sha1(buf.getvalue()).hexdigest()
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            if args.op == "status":
+                stale_note = ""
+                if LAST_FRAME_FILE.exists() and LAST_FRAME_FILE.read_text().strip() == frame_hash:
+                    stale_note = " · 画面与上次完全一致（如手机正在操作，可能是无障碍截屏卡死，可执行 restart-vnc）"
+                try:
+                    LAST_FRAME_FILE.write_text(frame_hash)
+                except OSError:
+                    pass
+                print(
+                    f"{ip}:{port} · 已认证 · {w} × {h} · "
+                    f"{'收到画面' if any(a != b for a, b in im.getextrema()) else '纯色画面，请检查手机解锁及截屏权限'}"
+                    f"{stale_note}"
+                )
+            elif args.op == "screen":
+                with args.png.open("xb") as out:
+                    out.write(buf.getvalue())
+                try:
+                    LAST_FRAME_FILE.write_text(frame_hash)
+                except OSError:
+                    pass
+                print(args.png.resolve())
+            else:
+                x, y = args.x, args.y
+                u, v = getattr(args, "x2", x), getattr(args, "y2", y)
+                if not (0 <= min(x, u) <= max(x, u) < w and 0 <= min(y, v) <= max(y, v) < h):
+                    sys.exit(f"坐标超出 {w} × {h}")
+                c.mouseMove(x, y)
+                c.mouseDown(1)
+                try:
+                    if args.op == "swipe":
+                        for i in range(1, 13):
+                            c.mouseMove(round(x + (u - x) * i / 12), round(y + (v - y) * i / 12))
+                            time.sleep(0.035)
+                    else:
+                        time.sleep(0.09)
+                finally:
+                    c.mouseUp(1)
+        else:
+            c.keyPress(dict(home="home", back="esc", recents="ctrl-shift-esc")[args.op])
+        c.pause(1.65)
+        if args.op in ["tap", "swipe", "home", "back", "recents"]:
+            after = os.environ.get("PHONECTL_AFTER")
+            if after:
+                stream, _ = grab()
+                with Path(after).open("xb") as f:
+                    f.write(stream.getvalue())
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description="phonectl · 通过 Tailscale 远控 Android 手机与同步相册原图。")
+    subs = parser.add_subparsers(dest="op", required=True)
+    for op in ["status", "home", "back", "recents", "view", "restart-vnc"]:
+        subs.add_parser(op)
+    subs.add_parser("screen").add_argument("png", type=Path)
+    for op in ["tap", "swipe"]:
+        p = subs.add_parser(op)
+        for key in (["x", "y"] if op == "tap" else ["x", "y", "x2", "y2"]):
+            p.add_argument(key, type=int)
+
+    p_photos = subs.add_parser("photos", help="只读同步手机相册原图（5901 Tailscale + 5902 局域网直连加速）")
+    psubs = p_photos.add_subparsers(dest="photo_op", required=True)
+
+    p_auth = psubs.add_parser("auth", help="保存手机助手显示的同步码到 macOS 钥匙串")
+    p_auth.add_argument("token", help="同步码，例如 XXXXX-XXXXX")
+
+    psubs.add_parser("status", help="检查手机照片同步服务状态与权限")
+
+    p_list = psubs.add_parser("list", help="列出指定日期以来的手机照片")
+    p_list.add_argument("--since", required=True, help="起始日期 YYYY-MM-DD")
+    p_list.add_argument("--buckets", default="", help="仅包含指定相册名（逗号分隔）")
+    p_list.add_argument("--video", action="store_true", help="同时列出视频")
+    p_list.add_argument("--tailscale-only", action="store_true", help="强制仅走 Tailscale")
+    p_list.add_argument("--json", dest="json_out", action="store_true", help="以 JSON 输出完整清单")
+
+    p_sync = psubs.add_parser("sync", help="按拍摄日期同步并双重去重（SHA-256 + 同名同大小）")
+    p_sync.add_argument("--since", required=True, help="起始日期 YYYY-MM-DD")
+    p_sync.add_argument("--dest", required=True, help="本地目标根目录")
+    p_sync.add_argument("--subfolder", default="Phone Camera", help="日期目录下的子目录名")
+    p_sync.add_argument("--buckets", default="", help="仅同步指定相册名（逗号分隔）")
+    p_sync.add_argument("--exclude-buckets", default="", help="排除指定相册名（逗号分隔）")
+    p_sync.add_argument("--video", action="store_true", help="同时同步视频")
+    p_sync.add_argument("--include-older-modified", action="store_true", help="包含拍摄时间早于 since 但近期修改的文件")
+    p_sync.add_argument("--dry-run", action="store_true", help="仅检查去重并预览，不实际下载")
+    p_sync.add_argument("--strict-sha-only", action="store_true", help="仅按 SHA-256 去重")
+    p_sync.add_argument("--tailscale-only", action="store_true", help="强制仅走 Tailscale")
+    p_sync.add_argument("--workers", type=int, default=4, help="并发数（默认 4）")
+    return parser
+
+
+def main():
+    args = build_parser().parse_args()
+    cfg = load_config()
+    if args.op == "photos":
+        cmd_photos(cfg, args)
+    elif args.op == "restart-vnc":
+        cmd_restart_vnc(cfg)
+    else:
+        cmd_vnc(cfg, args)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        main()
+    except (OSError, sp.SubprocessError, ValueError) as e:
+        sys.exit(f"操作未完成（{e}）。请检查 Tailscale、手机端服务和钥匙串。")
+    finally:
+        if getattr(api, "_THREAD", None) is not None:
+            api.shutdown()

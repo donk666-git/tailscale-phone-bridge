@@ -1,0 +1,11 @@
+{
+  "device_hostname": "my-android-phone",
+  "tailscale_ip": "100.x.y.z",
+  "vnc_port": 5900,
+  "photo_port": 5901,
+  "lan_photo_port": 5902,
+  "vnc_keychain_service": "tailbridge-vnc",
+  "photo_keychain_service": "tailbridge-photo",
+  "keychain_account": "owner",
+  "tailscale_cli": "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+}

@@ -1,0 +1,34 @@
+# Secrets & signing keys (NEVER commit)
+*.p12
+*.jks
+*.keystore
+*.pem
+*.key
+pass
+.env
+local.env
+config.json
+
+# Build artifacts & dependencies
+build/
+work/
+sdk/
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.apk
+*.ap_
+*.dex
+*.class
+
+# Personal runtime caches & screenshots
+*.png
+*.jpg
+*.jpeg
+*.heic
+*.mp4
+*.part
+*_cache.json
+.DS_Store
+Thumbs.db
